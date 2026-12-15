@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { extractAudio } from "../extractors/audio.js";
-import { parseHMS, formatHMS } from "../utils/timestamps.js";
+import { parseHMS, formatHMS, parseLooseTimestamp } from "../utils/timestamps.js";
 import { planChunks, type SilenceDetector } from "../extractors/audio-chunker.js";
 import { getVideoMetadata } from "../extractors/frames.js";
 
@@ -95,8 +95,20 @@ export function parseGeminiAudioResponse(raw: string): ParsedGeminiAudio {
   return { transcription, audio_tags };
 }
 
-function offsetTimestamp(hms: string, offsetSec: number): string {
-  return formatHMS(parseHMS(hms) + offsetSec);
+/**
+ * Reads a model-produced start/end pair leniently ("HH:MM:SS", "MM:SS" or
+ * plain seconds) and shifts it by offsetSec. A value that cannot be read
+ * falls back to the other end of the pair, then to 0, so one odd timestamp
+ * never discards the transcript.
+ */
+export function normalizeGeminiRange(
+  start: unknown,
+  end: unknown,
+  offsetSec: number,
+): { start: string; end: string } {
+  const startSec = parseLooseTimestamp(start) ?? parseLooseTimestamp(end) ?? 0;
+  const endSec = Math.max(parseLooseTimestamp(end) ?? startSec, startSec);
+  return { start: formatHMS(startSec + offsetSec), end: formatHMS(endSec + offsetSec) };
 }
 
 export async function transcribeChunk(
@@ -174,13 +186,11 @@ Use "00:00:00" if you cannot determine a timestamp. Return empty arrays if no sp
 
     const parsed = parseGeminiAudioResponse(response.text ?? "");
     const segments = parsed.transcription.map(s => ({
-      start: offsetTimestamp(s.start, offsetSec),
-      end: offsetTimestamp(s.end, offsetSec),
+      ...normalizeGeminiRange(s.start, s.end, offsetSec),
       text: s.text,
     }));
     const tags = parsed.audio_tags.map(t => ({
-      start: offsetTimestamp(t.start, offsetSec),
-      end: offsetTimestamp(t.end, offsetSec),
+      ...normalizeGeminiRange(t.start, t.end, offsetSec),
       tag: t.tag,
     }));
 

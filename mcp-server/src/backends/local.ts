@@ -6,7 +6,9 @@ import {
   rmSync,
   createReadStream,
   readFileSync,
+  renameSync,
   unlinkSync,
+  writeFileSync,
 } from "fs";
 import { createHash } from "crypto";
 import { basename, dirname, join } from "path";
@@ -68,56 +70,23 @@ async function transcribeWithWhisperCpp(
     "large-v3-turbo":  "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
   };
 
-  if (!existsSync(modelPath)) {
-    const dir = dirname(modelPath);
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-
-    const downloadUrl = `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${resolved}.bin`;
-    console.error(`[cvv] Downloading whisper model ggml-${resolved}.bin...`);
-    await execFileAsync("curl", ["-L", "-o", modelPath, downloadUrl], {
-      timeout: 600_000,
-    });
-    console.error(`[cvv] Model downloaded to ${modelPath}`);
-
-    if (!existsSync(modelPath)) {
-      throw new Error(`Failed to download model from ${downloadUrl}`);
-    }
-
-    const expectedSha = KNOWN_CHECKSUMS[resolved];
-    if (expectedSha) {
-      const hash = createHash("sha256");
-      await pipeline(createReadStream(modelPath), hash);
-      const actual = hash.digest("hex");
-      if (actual !== expectedSha) {
-        throw new Error(
-          `Model checksum mismatch for ggml-${resolved}.bin — expected ${expectedSha}, got ${actual}. ` +
-          `The downloaded file may be corrupt or tampered with.`,
-        );
-      }
-      console.error(`[cvv] Checksum verified for ggml-${resolved}.bin`);
-    } else {
-      console.error(`[cvv] Warning: no known checksum for model "${resolved}" — skipping verification`);
-    }
-  }
+  await ensureModelFile(
+    modelPath,
+    `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${resolved}.bin`,
+    KNOWN_CHECKSUMS[resolved],
+    `whisper model ggml-${resolved}.bin`,
+  );
 
   // Silero VAD model — small (~2MB), downloaded once and reused. Without VAD,
   // whisper-cli hallucinates fabricated text on silent / score-only audio.
   // See https://github.com/openai/whisper/discussions/679 for the failure mode.
   const vadModelPath = `${modelDir}/ggml-silero-v5.1.2.bin`;
-  if (!existsSync(vadModelPath)) {
-    const dir = dirname(vadModelPath);
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    const vadUrl =
-      "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin";
-    console.error(`[cvv] Downloading Silero VAD model...`);
-    await execFileAsync("curl", ["-L", "-o", vadModelPath, vadUrl], {
-      timeout: 120_000,
-    });
-    if (!existsSync(vadModelPath)) {
-      throw new Error(`Failed to download VAD model from ${vadUrl}`);
-    }
-    console.error(`[cvv] VAD model downloaded to ${vadModelPath}`);
-  }
+  await ensureModelFile(
+    vadModelPath,
+    "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin",
+    undefined,
+    "Silero VAD model",
+  );
 
   // --output-json writes a JSON *file*, not stdout. We give it an explicit
   // prefix via -of so we know where to read from, then read, parse, clean up.
@@ -149,6 +118,90 @@ async function transcribeWithWhisperCpp(
   return parseWhisperOutput(normalizeWhisperCppJson(rawJson));
 }
 
+const MODEL_DOWNLOAD_TIMEOUT_MS = 60 * 60 * 1000;
+
+async function sha256File(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  await pipeline(createReadStream(path), hash);
+  return hash.digest("hex");
+}
+
+export interface DownloadDeps {
+  download?: (url: string, partPath: string) => Promise<void>;
+}
+
+async function curlDownload(url: string, partPath: string): Promise<void> {
+  // --fail: an HTTP error must fail the command instead of saving the error
+  // page as the model. -C -: resume a partial download left by a timeout.
+  await execFileAsync(
+    "curl",
+    ["--fail", "--location", "--silent", "--show-error", "--retry", "3", "-C", "-", "-o", partPath, url],
+    { timeout: MODEL_DOWNLOAD_TIMEOUT_MS },
+  );
+}
+
+/**
+ * Makes sure a model file exists and is intact before it is used.
+ *
+ * Downloads go to `<path>.part` and are moved into place only once complete
+ * and, when a checksum is known, verified, so a failed or interrupted
+ * download can never be mistaken for a usable model. A model file left by an
+ * earlier version is checked once against its known checksum (recorded with
+ * a `<path>.verified` marker) and downloaded again if it does not match.
+ */
+export async function ensureModelFile(
+  path: string,
+  url: string,
+  expectedSha: string | undefined,
+  label: string,
+  deps: DownloadDeps = {},
+): Promise<void> {
+  const download = deps.download ?? curlDownload;
+  const markerPath = `${path}.verified`;
+  const partPath = `${path}.part`;
+
+  if (existsSync(path)) {
+    if (!expectedSha || existsSync(markerPath)) return;
+    if ((await sha256File(path)) === expectedSha) {
+      writeFileSync(markerPath, expectedSha);
+      return;
+    }
+    console.error(`[cvv] ${label} on disk does not match its checksum; downloading it again`);
+    rmSync(path, { force: true });
+  }
+
+  mkdirSync(dirname(path), { recursive: true });
+  console.error(`[cvv] Downloading ${label}...`);
+  try {
+    await download(url, partPath);
+  } catch (err) {
+    // The partial file is kept so the next attempt can resume it.
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to download ${label} from ${url}: ${detail}`);
+  }
+
+  if (!existsSync(partPath)) {
+    throw new Error(`Failed to download ${label} from ${url}: no file was written`);
+  }
+
+  if (expectedSha) {
+    const actual = await sha256File(partPath);
+    if (actual !== expectedSha) {
+      rmSync(partPath, { force: true });
+      throw new Error(
+        `Checksum mismatch for ${label}: expected ${expectedSha}, got ${actual}. ` +
+          "The download was corrupt or tampered with and has been deleted; try again.",
+      );
+    }
+  } else {
+    console.error(`[cvv] Warning: no known checksum for ${label}; skipping verification`);
+  }
+
+  renameSync(partPath, path);
+  if (expectedSha) writeFileSync(markerPath, expectedSha);
+  console.error(`[cvv] ${label} ready at ${path}`);
+}
+
 // whisper-cli writes segments as { timestamps: { from, to }, offsets: { from, to }, text }
 // where offsets are in milliseconds. parseWhisperOutput expects seg.start / seg.end
 // in seconds. Normalize so parseWhisperOutput's existing logic works.
@@ -174,36 +227,40 @@ function normalizeWhisperCppJson(raw: string): string {
 
 async function transcribeWithWhisperPython(
   wavPath: string,
-  model: string,
+  model: WhisperModel,
   whisperAt: boolean,
 ): Promise<AudioResult> {
   const command = whisperAt ? "whisper-at" : "whisper";
+
+  // The Python CLI only accepts real model names, so resolve "auto" here
+  // (every name recommendWhisperModel returns is one it knows).
+  const resolvedModel = resolveModel(model);
 
   // openai-whisper Python CLI does not accept "auto" for --language;
   // omitting the flag triggers the built-in language auto-detection from
   // the first 30 seconds of audio, which is the behavior we want.
   //
-  // We also pin --output_dir to the same scratch directory as the wav
-  // input so whisper's side-effect JSON file lands in our temp dir and
-  // gets reaped with it, instead of polluting the user's CWD.
+  // The CLI prints "[00:00.000 --> 00:05.000] text" lines on stdout, not
+  // JSON; the JSON goes to <output_dir>/<input name>.json. Pin output_dir to
+  // the wav's scratch directory, read that file, then delete it.
   const outputDir = dirname(wavPath);
+  const jsonPath = join(outputDir, basename(wavPath, ".wav") + ".json");
 
-  const { stdout } = await execFileAsync(command, [
+  await execFileAsync(command, [
     wavPath,
-    "--model", model,
+    "--model", resolvedModel,
     "--output_format", "json",
     "--output_dir", outputDir,
+    "--verbose", "False",
   ], { timeout: 600_000, maxBuffer: 50 * 1024 * 1024 });
 
-  // Best-effort cleanup of the on-disk JSON; we already have what we
-  // need on stdout via parseWhisperOutput. The CLI derives the output
-  // filename from the input wav, so derive it the same way.
-  try {
-    const jsonName = basename(wavPath, ".wav") + ".json";
-    rmSync(join(outputDir, jsonName), { force: true });
-  } catch { /* ignore */ }
+  if (!existsSync(jsonPath)) {
+    throw new Error(`${command} did not produce expected JSON output at ${jsonPath}`);
+  }
+  const rawJson = readFileSync(jsonPath, "utf-8");
+  try { rmSync(jsonPath, { force: true }); } catch { /* best-effort cleanup */ }
 
-  return parseWhisperOutput(stdout);
+  return parseWhisperOutput(rawJson);
 }
 
 function parseWhisperOutput(output: string): AudioResult {

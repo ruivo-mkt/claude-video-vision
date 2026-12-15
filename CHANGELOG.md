@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Frame timestamps keep sub-second precision.** Frames that fall inside a second are labelled `HH:MM:SS.mmm` (e.g. `00:00:00.500`); whole seconds stay `HH:MM:SS`. `start_time`, `end_time`, segment `start` / `end` and `video_detail`'s `view` also accept `HH:MM:SS.mmm`.
+- **`max_frames` now applies to segment requests.** When `video_watch` segments would produce more frames, every segment's fps is lowered by the same factor and the result says so. `video_detail` returns at most `max_frames` images per call, evenly sampled.
+- **`video_analyze` `frame_stats` are averaged into time buckets** (at most ~300 entries; bucket width in `frame_stats_interval_seconds`) instead of one entry per frame.
+
+### Fixed
+
+- **Python Whisper engine:** the default model `auto` was passed to the CLI, which rejects it; and the transcript was read from the CLI's screen output instead of its JSON file, so it came back as one block stamped `00:00:00`.
+- **Whisper model downloads:** an HTTP error page, an interrupted download or a checksum mismatch could leave a file at the model path that was then used from then on. Downloads now go to a `.part` file, fail on HTTP errors, resume after a timeout, and move into place only once verified. A corrupt model left by an earlier version is detected and downloaded again.
+- **OpenAI backend failed on audio longer than ~13.6 minutes** (the API's 25 MB upload limit). Long audio is now split into pieces under the limit, cut at silences for whole videos, with retry and per-piece warnings like the Gemini backend.
+- **Frames within the same second shared a label**, and with `enable_index` on they overwrote each other in the session cache.
+- **`default_fps` was never read;** `video_watch` now uses it when `fps` is not given.
+- **A malformed `config.json` stopped the MCP server from starting.** The server now starts, tools report which file and setting is wrong, and `video_configure` repairs the file (keeping a `.bak` copy).
+- **`video_analyze` blur and exposure stats were always empty:** the parser expected a `# frame:` header that ffmpeg does not write.
+- **Gemini transcripts:** one timestamp in an unexpected form (e.g. `01:05`) discarded the whole transcript or chunk. Timestamps are now read leniently.
+- Temporary working folders get unique names, so calls running at the same time can no longer delete each other's files.
+
 ## [1.4.0] - 2026-10-05
 
 ### Changed

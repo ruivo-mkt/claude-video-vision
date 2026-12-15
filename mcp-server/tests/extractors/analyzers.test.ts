@@ -1,10 +1,15 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { execFile } from "child_process";
 import { promisify } from "util";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
+  parseBlurOutput,
+  parseSignalstatsOutput,
+  aggregateFrameStats,
+  frameStatsIntervalSeconds,
+  MAX_FRAME_STATS_ENTRIES,
   buildAnalysisCommand,
   DEFAULT_SCDET_THRESHOLD,
   parseScdetFromMetaFile,
@@ -504,3 +509,79 @@ describe("runAnalysisCommand", () => {
     });
   });
 });
+
+describe("aggregateFrameStats", () => {
+  it("keeps a long video's frame_stats within the entry limit", () => {
+    const duration = 3600;
+    const interval = frameStatsIntervalSeconds(duration);
+    // One reading per frame at 30 fps for an hour.
+    const blur = Array.from({ length: duration * 30 }, (_, i) => ({
+      timestamp: new Date((i / 30) * 1000).toISOString().slice(11, 19),
+      blur: 2,
+    }));
+    const stats = aggregateFrameStats(blur, [], interval);
+    expect(stats.length).toBeLessThanOrEqual(MAX_FRAME_STATS_ENTRIES);
+    expect(stats[0]).toEqual({ timestamp: "00:00:00", blur: 2 });
+  });
+
+  it("averages blur and exposure readings that share a bucket", () => {
+    const stats = aggregateFrameStats(
+      [{ timestamp: "00:00:00", blur: 1 }, { timestamp: "00:00:01", blur: 3 }, { timestamp: "00:00:02", blur: 5 }],
+      [{ timestamp: "00:00:00", brightness: 100, saturation: 10 }, { timestamp: "00:00:01", brightness: 50 }],
+      2,
+    );
+    expect(stats).toEqual([
+      { timestamp: "00:00:00", blur: 2, brightness: 75, saturation: 10 },
+      { timestamp: "00:00:02", blur: 5 },
+    ]);
+  });
+
+  it("uses one-second buckets for short videos", () => {
+    expect(frameStatsIntervalSeconds(60)).toBe(1);
+    expect(frameStatsIntervalSeconds(3600)).toBe(12);
+  });
+});
+
+describe("parseBlurOutput / parseSignalstatsOutput", () => {
+  const sample = [
+    "frame:0    pts:0       pts_time:0",
+    "lavfi.blur=5.4",
+    "lavfi.signalstats.YAVG=125.3",
+    "lavfi.signalstats.UAVG=128",
+    "lavfi.signalstats.VAVG=131",
+    "frame:1    pts:512     pts_time:0.0333",
+    "lavfi.blur=6",
+    "lavfi.signalstats.YAVG=120",
+    "",
+  ].join("\n");
+
+  it("reads ffmpeg's metadata=print format (no leading '#')", () => {
+    expect(parseBlurOutput(sample).map((e) => e.blur)).toEqual([5.4, 6]);
+    expect(parseSignalstatsOutput(sample).map((e) => e.brightness)).toEqual([125.3, 120]);
+    expect(parseSignalstatsOutput(sample)[0].saturation).toBe(3);
+  });
+
+  it("still accepts headers with a leading '# '", () => {
+    expect(parseBlurOutput(sample.replace(/^frame:/gm, "# frame:")).map((e) => e.blur)).toEqual([5.4, 6]);
+  });
+
+  it("parses the file a real ffmpeg run writes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cvv-meta-real-"));
+    try {
+      // A patterned clip: the solid-colour fixture gives blur=nan on every frame.
+      const fixture = join(dir, "pattern.mp4");
+      await execFileAsync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=30", fixture]);
+      const cmd = buildAnalysisCommand(fixture, {
+        scene_changes: false, black_intervals: false, silence: false, freeze: false,
+        motion: false, blur: true, exposure: true, loudness: false, transcription: false,
+      }, dir)!;
+      await runAnalysisCommand(cmd.args, 1);
+      const meta = readFileSync(cmd.videoMetaFile, "utf-8");
+      expect(parseBlurOutput(meta)).toHaveLength(30);
+      expect(parseSignalstatsOutput(meta).every((e) => e.brightness !== undefined)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+

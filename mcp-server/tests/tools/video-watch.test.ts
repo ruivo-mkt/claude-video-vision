@@ -95,3 +95,28 @@ describe("deriveFps", () => {
     expect(result).toBe(5); // 5 / 1
   });
 });
+
+describe("persistFramesToSession with sub-second frames", () => {
+  let root: string;
+  afterEach(() => {
+    if (root) rmSync(root, { recursive: true, force: true });
+  });
+
+  it("keeps every frame when two fall within the same second", () => {
+    root = mkdtempSync(join(tmpdir(), "cvv-persist-subsecond-"));
+    const work = join(root, "work");
+    mkdirSync(work, { recursive: true });
+    writeFileSync(join(work, "frame_0001.jpg"), "first");
+    writeFileSync(join(work, "frame_0002.jpg"), "second");
+
+    const manifest = persistFramesToSession(createManifest("hash", "/video.mp4"), join(root, "session"), "jpeg", [
+      { timestamp: "00:00:00", resolution: 512, sourcePath: join(work, "frame_0001.jpg") },
+      { timestamp: "00:00:00.500", resolution: 512, sourcePath: join(work, "frame_0002.jpg") },
+    ]);
+
+    const frames = manifest.resolutions["512/jpeg"].frames;
+    expect(frames.map((f) => f.timestamp)).toEqual(["00:00:00", "00:00:00.500"]);
+    expect(frames.map((f) => readFileSync(f.file, "utf-8"))).toEqual(["first", "second"]);
+  });
+});
+

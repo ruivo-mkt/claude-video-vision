@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { waitForFileActive } from "../../src/backends/gemini-api.js";
+import { normalizeGeminiRange, waitForFileActive } from "../../src/backends/gemini-api.js";
 import { formatHMS } from "../../src/utils/timestamps.js";
 
 interface FakeFile {
@@ -417,3 +417,21 @@ describe("analyzeWithGeminiApi orchestrator", () => {
     expect(result.warnings).toBeUndefined();
   });
 });
+
+describe("normalizeGeminiRange", () => {
+  it("shifts well-formed HH:MM:SS timestamps by the chunk offset", () => {
+    expect(normalizeGeminiRange("00:00:05", "00:00:09", 600)).toEqual({ start: "00:10:05", end: "00:10:09" });
+  });
+
+  it("accepts MM:SS and plain seconds instead of throwing", () => {
+    expect(normalizeGeminiRange("01:05", "01:10", 0)).toEqual({ start: "00:01:05", end: "00:01:10" });
+    expect(normalizeGeminiRange("5.5", "8", 0)).toEqual({ start: "00:00:05", end: "00:00:08" });
+  });
+
+  it("falls back instead of discarding the entry when a value is unreadable", () => {
+    expect(normalizeGeminiRange("unknown", "00:00:09", 0)).toEqual({ start: "00:00:09", end: "00:00:09" });
+    expect(normalizeGeminiRange("00:00:04", "n/a", 0)).toEqual({ start: "00:00:04", end: "00:00:04" });
+    expect(normalizeGeminiRange(null, undefined, 0)).toEqual({ start: "00:00:00", end: "00:00:00" });
+  });
+});
+

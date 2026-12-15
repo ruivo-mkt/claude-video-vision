@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { loadConfig, saveConfig, defaultConfig } from "../src/config.js";
+import { ConfigError, loadConfig, saveConfig, defaultConfig } from "../src/config.js";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
@@ -77,5 +77,34 @@ describe("config", () => {
     const loaded = loadConfig(configPath);
     expect(loaded.audio_model).toBe("gemini-3.1-pro-preview");
     expect(loaded.audio_max_output_tokens).toBe(65536);
+  });
+});
+
+describe("config errors", () => {
+  const dir = join(tmpdir(), "cvv-config-errors-" + Date.now());
+  const configPath = join(dir, "config.json");
+
+  beforeEach(() => mkdirSync(dir, { recursive: true }));
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("throws a ConfigError naming the file when it is not valid JSON", () => {
+    writeFileSync(configPath, '{ "backend": "local", }');
+    expect(() => loadConfig(configPath)).toThrow(ConfigError);
+    expect(() => loadConfig(configPath)).toThrow(configPath);
+  });
+
+  it("names settings with values of the wrong type", () => {
+    writeFileSync(configPath, JSON.stringify({ backend: "whisper", max_frames: "lots" }));
+    expect(() => loadConfig(configPath)).toThrow(/"backend".*"max_frames"/);
+  });
+
+  it("rejects a file that is not a JSON object", () => {
+    writeFileSync(configPath, "[1, 2]");
+    expect(() => loadConfig(configPath)).toThrow(/JSON object/);
+  });
+
+  it("keeps unknown keys so newer config files still load", () => {
+    writeFileSync(configPath, JSON.stringify({ backend: "local", future_setting: 1 }));
+    expect((loadConfig(configPath) as unknown as Record<string, unknown>).future_setting).toBe(1);
   });
 });

@@ -118,6 +118,8 @@ export interface VideoAnalysis {
   silence_intervals: Interval[];
   freeze_intervals: Interval[];
   frame_stats: FrameStats[];
+  /** Width in seconds of each frame_stats entry (readings are averaged per bucket). */
+  frame_stats_interval_seconds?: number;
   loudness_summary?: { mean_lufs: number; range_lu: number };
   transcription?: TranscriptionSegment[];
   audio_warnings?: ChunkWarning[];
@@ -146,6 +148,8 @@ export interface Segment {
   end: string;
   fps: number;
   resolution?: number;
+  /** Hard cap on frames for this segment (set by fitSegmentsToFrameBudget). */
+  max_frames?: number;
 }
 
 export interface ChunkPlan {

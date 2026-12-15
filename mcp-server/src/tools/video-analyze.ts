@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { join } from "path";
 import { homedir } from "os";
-import { mkdirSync, rmSync, existsSync, readFileSync } from "fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { loadConfig } from "../config.js";
@@ -14,7 +14,7 @@ import { getVideoMetadata } from "../extractors/frames.js";
 import { extractAudio } from "../extractors/audio.js";
 import { analyzeWithGeminiApi } from "../backends/gemini-api.js";
 import { transcribeWithWhisper } from "../backends/local.js";
-import { transcribeWithOpenAI } from "../backends/openai.js";
+import { analyzeWithOpenAI } from "../backends/openai.js";
 import {
   buildAnalysisCommand,
   DEFAULT_SCDET_THRESHOLD,
@@ -30,6 +30,8 @@ import {
   parseSignalstatsOutput,
   parseEbur128Output,
   deriveContentProfile,
+  aggregateFrameStats,
+  frameStatsIntervalSeconds,
 } from "../extractors/analyzers.js";
 import {
   getSessionDir,
@@ -83,11 +85,11 @@ export function registerVideoAnalyze(server: McpServer): void {
         blur: z
           .boolean()
           .default(false)
-          .describe("Measure blur/sharpness per frame (blurdetect)"),
+          .describe("Measure blur/sharpness (blurdetect). Readings are averaged into frame_stats entries frame_stats_interval_seconds wide (at most ~300 entries)."),
         exposure: z
           .boolean()
           .default(false)
-          .describe("Measure brightness and saturation per frame (signalstats)"),
+          .describe("Measure brightness and saturation (signalstats). Averaged into the same frame_stats buckets as blur."),
         loudness: z
           .boolean()
           .default(false)
@@ -108,8 +110,7 @@ export function registerVideoAnalyze(server: McpServer): void {
       const metadata = await getVideoMetadata(safePath);
 
       // 2. Create temp work dir
-      const workDir = join(tmpdir(), `cvv-analyze-${Date.now()}`);
-      mkdirSync(workDir, { recursive: true });
+      const workDir = mkdtempSync(join(tmpdir(), "cvv-analyze-"));
 
       let analysis: VideoAnalysis = {
         scenes: [],
@@ -173,47 +174,18 @@ export function registerVideoAnalyze(server: McpServer): void {
             analysis.content_profile = deriveContentProfile(sitiData.siAvg, sitiData.tiAvg);
           }
 
-          if (filters.blur && existsSync(cmd.videoMetaFile)) {
+          // Per-frame blur / exposure readings, averaged into time buckets so
+          // the result stays small for long videos.
+          if ((filters.blur || filters.exposure) && existsSync(cmd.videoMetaFile)) {
             const videoMetaContent = readFileSync(cmd.videoMetaFile, "utf-8");
-            const blurData = parseBlurOutput(videoMetaContent);
-
-            // Merge blur data into frame_stats
-            for (const entry of blurData) {
-              const existing = analysis.frame_stats.find(
-                (fs) => fs.timestamp === entry.timestamp,
-              );
-              if (existing) {
-                existing.blur = entry.blur;
-              } else {
-                analysis.frame_stats.push({ timestamp: entry.timestamp, blur: entry.blur });
-              }
-            }
+            const interval = frameStatsIntervalSeconds(metadata.duration_seconds);
+            analysis.frame_stats = aggregateFrameStats(
+              filters.blur ? parseBlurOutput(videoMetaContent) : [],
+              filters.exposure ? parseSignalstatsOutput(videoMetaContent) : [],
+              interval,
+            );
+            analysis.frame_stats_interval_seconds = interval;
           }
-
-          if (filters.exposure && existsSync(cmd.videoMetaFile)) {
-            const videoMetaContent = readFileSync(cmd.videoMetaFile, "utf-8");
-            const exposureData = parseSignalstatsOutput(videoMetaContent);
-
-            // Merge exposure data into frame_stats
-            for (const entry of exposureData) {
-              const existing = analysis.frame_stats.find(
-                (fs) => fs.timestamp === entry.timestamp,
-              );
-              if (existing) {
-                existing.brightness = entry.brightness;
-                existing.saturation = entry.saturation;
-              } else {
-                analysis.frame_stats.push({
-                  timestamp: entry.timestamp,
-                  brightness: entry.brightness,
-                  saturation: entry.saturation,
-                });
-              }
-            }
-          }
-
-          // Sort frame_stats by timestamp for consistent output
-          analysis.frame_stats.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
         }
 
         // 7. Handle transcription separately (not an ffmpeg filter)
@@ -228,9 +200,7 @@ export function registerVideoAnalyze(server: McpServer): void {
           } else if (config.backend === "gemini-api") {
             audioResult = await analyzeWithGeminiApi(safePath, config);
           } else if (config.backend === "openai") {
-            const audioDir = join(workDir, "audio");
-            const wavPath = await extractAudio(safePath, audioDir, {});
-            audioResult = await transcribeWithOpenAI(wavPath);
+            audioResult = await analyzeWithOpenAI(safePath, config);
           } else if (config.backend === "local") {
             const audioDir = join(workDir, "audio");
             const modelDir = join(homedir(), ".claude-video-vision", "models");

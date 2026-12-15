@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { extractFramesBySegments, generateTimestampsForSegment } from "../../src/extractors/frames.js";
+import { extractFramesBySegments, fitSegmentsToFrameBudget, generateTimestampsForSegment } from "../../src/extractors/frames.js";
 import { join } from "path";
 import { rmSync, existsSync, mkdirSync, writeFileSync, readFileSync } from "fs";
 import { tmpdir } from "os";
@@ -73,5 +73,87 @@ describe("segment-based frame extraction", () => {
       expect(result.map((f) => f.timestamp)).toEqual(["00:00:01"]);
       expect(readFileSync(result[0].sourcePath!).toString()).not.toBe("stale");
     });
+  });
+});
+
+describe("sub-second frame timestamps", () => {
+  it("labels every sample distinctly above 1 fps", () => {
+    const timestamps = generateTimestampsForSegment({ start: "00:00:00", end: "00:00:02", fps: 2 });
+    expect(timestamps).toEqual(["00:00:00", "00:00:00.500", "00:00:01", "00:00:01.500"]);
+  });
+
+  it("extracts distinctly labelled frames when a segment runs faster than 1 fps", async () => {
+    const out = join(tmpdir(), "cvv-subsecond-" + Date.now());
+    try {
+      const frames = await extractFramesBySegments(
+        FIXTURE,
+        [{ start: "00:00:00", end: "00:00:02", fps: 4, resolution: 128 }],
+        out,
+        "jpeg",
+      );
+      expect(frames.length).toBeGreaterThanOrEqual(7);
+      expect(new Set(frames.map((f) => f.timestamp)).size).toBe(frames.length);
+      expect(frames[1].timestamp).toBe("00:00:00.250");
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts a sub-second segment start", async () => {
+    const out = join(tmpdir(), "cvv-subsecond-start-" + Date.now());
+    try {
+      const frames = await extractFramesBySegments(
+        FIXTURE,
+        [{ start: "00:00:00.500", end: "00:00:01.500", fps: 2, resolution: 128 }],
+        out,
+        "jpeg",
+      );
+      expect(frames.map((f) => f.timestamp)).toEqual(["00:00:00.500", "00:00:01"]);
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("fitSegmentsToFrameBudget", () => {
+  it("leaves segments alone when they fit", () => {
+    const segments: Segment[] = [{ start: "00:00:00", end: "00:00:10", fps: 1 }];
+    const result = fitSegmentsToFrameBudget(segments, 100);
+    expect(result.scaled).toBe(false);
+    expect(result.segments).toBe(segments);
+  });
+
+  it("lowers every segment's fps by the same factor and caps the total", () => {
+    const segments: Segment[] = [
+      { start: "00:00:00", end: "00:10:00", fps: 2 }, // 1200 frames
+      { start: "00:20:00", end: "00:30:00", fps: 1 }, // 600 frames
+    ];
+    const result = fitSegmentsToFrameBudget(segments, 90);
+    expect(result.scaled).toBe(true);
+    expect(result.requestedFrames).toBe(1800);
+    expect(result.segments[0].fps).toBeCloseTo(0.1);
+    expect(result.segments[1].fps).toBeCloseTo(0.05);
+    const total = result.segments.reduce((sum, s) => sum + (s.max_frames ?? 0), 0);
+    expect(total).toBeLessThanOrEqual(90);
+    // Both ranges keep frames: the later one is not starved.
+    expect(result.segments[1].max_frames).toBeGreaterThan(0);
+  });
+
+  it("holds real extraction to the budget", async () => {
+    const out = join(tmpdir(), "cvv-budget-" + Date.now());
+    try {
+      const { segments } = fitSegmentsToFrameBudget(
+        [
+          { start: "00:00:00", end: "00:00:01", fps: 30, resolution: 128 },
+          { start: "00:00:01", end: "00:00:03", fps: 30, resolution: 128 },
+        ],
+        6,
+      );
+      const frames = await extractFramesBySegments(FIXTURE, segments, out, "jpeg");
+      expect(frames.length).toBeLessThanOrEqual(6);
+      expect(frames.some((f) => f.timestamp >= "00:00:01")).toBe(true);
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
   });
 });
