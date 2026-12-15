@@ -1,9 +1,9 @@
 import { z } from "zod";
 import { join } from "path";
 import { homedir } from "os";
-import { rmSync, existsSync } from "fs";
+import { copyFileSync, rmSync, existsSync } from "fs";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { loadConfig, saveConfig } from "../config.js";
+import { ConfigError, defaultConfig, loadConfig, saveConfig } from "../config.js";
 
 const CONFIG_PATH = join(homedir(), ".claude-video-vision", "config.json");
 
@@ -40,7 +40,21 @@ export function registerVideoConfigure(server: McpServer): void {
         }
       }
 
-      const current = loadConfig(CONFIG_PATH);
+      // If the existing file is unreadable, keep a backup and start from the
+      // defaults, so the setup wizard can always repair the configuration.
+      let current;
+      let recoveryNote = "";
+      try {
+        current = loadConfig(CONFIG_PATH);
+      } catch (err) {
+        if (!(err instanceof ConfigError)) throw err;
+        const backupPath = `${CONFIG_PATH}.bak`;
+        copyFileSync(CONFIG_PATH, backupPath);
+        current = { ...defaultConfig };
+        recoveryNote =
+          `\n\nThe previous settings file could not be used (${err.message}). ` +
+          `It was saved to ${backupPath} and replaced with defaults plus the settings given here.`;
+      }
       const updated = { ...current };
 
       for (const [key, value] of Object.entries(params)) {
@@ -55,6 +69,7 @@ export function registerVideoConfigure(server: McpServer): void {
       if (params.clear_sessions) {
         responseText += "\n\nAll sessions have been cleared.";
       }
+      responseText += recoveryNote;
       return { content: [{ type: "text", text: responseText }] };
     },
   );

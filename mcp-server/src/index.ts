@@ -26,12 +26,18 @@ registerVideoAnalyze(server);
 registerVideoDetail(server);
 
 const CONFIG_PATH = join(homedir(), ".claude-video-vision", "config.json");
-const config = loadConfig(CONFIG_PATH);
-if (config.enable_index) {
-  const sessionsDir = join(homedir(), ".claude-video-vision", "sessions");
-  cleanExpiredSessions(sessionsDir, config.session_max_age_days);
+// A broken settings file must not stop the server from starting: the tools
+// report the problem to the user when they run. Skip the startup cleanup.
+try {
+  const config = loadConfig(CONFIG_PATH);
+  if (config.enable_index) {
+    const sessionsDir = join(homedir(), ".claude-video-vision", "sessions");
+    cleanExpiredSessions(sessionsDir, config.session_max_age_days);
+  }
+  cleanExpiredDownloads(getDownloadsDir(), config.downloads_max_age_days);
+} catch (err) {
+  console.error(`[cvv] ${err instanceof Error ? err.message : String(err)}`);
 }
-cleanExpiredDownloads(getDownloadsDir(), config.downloads_max_age_days);
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

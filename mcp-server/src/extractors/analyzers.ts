@@ -1,8 +1,8 @@
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { join } from "path";
-import type { AnalysisFilters, AnalysisIncomplete, SceneChange, Interval } from "../types.js";
-import { formatHMS } from "../utils/timestamps.js";
+import type { AnalysisFilters, AnalysisIncomplete, FrameStats, SceneChange, Interval } from "../types.js";
+import { formatHMS, parseHMS } from "../utils/timestamps.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -344,11 +344,19 @@ export function parseSitiOutput(stderr: string): { siAvg?: number; tiAvg?: numbe
   return { siAvg: avg(siValues), tiAvg: avg(tiValues) };
 }
 
+/**
+ * Matches one frame block of ffmpeg's `metadata=mode=print` output. ffmpeg
+ * writes the header as `frame:0    pts:0       pts_time:0`; a leading `# `
+ * is also accepted. Group 1 is pts_time, group 2 the block's key=value lines.
+ */
+const METADATA_FRAME_RE = (): RegExp =>
+  /^(?:# )?frame:\d+[^\n]*?pts_time:([\d.]+)([\s\S]*?)(?=^(?:# )?frame:|(?![\s\S]))/gm;
+
 export function parseBlurOutput(
   metaFileContent: string,
 ): Array<{ timestamp: string; blur: number }> {
   const results: Array<{ timestamp: string; blur: number }> = [];
-  const frameRe = /# frame:\d+.*?pts_time:([\d.]+)([\s\S]*?)(?=# frame:|$)/g;
+  const frameRe = METADATA_FRAME_RE();
   const blurRe = /lavfi\.blur=([\d.]+)/;
 
   let m: RegExpExecArray | null;
@@ -366,7 +374,7 @@ export function parseSignalstatsOutput(
   metaFileContent: string,
 ): Array<{ timestamp: string; brightness?: number; saturation?: number }> {
   const results: Array<{ timestamp: string; brightness?: number; saturation?: number }> = [];
-  const frameRe = /# frame:\d+.*?pts_time:([\d.]+)([\s\S]*?)(?=# frame:|$)/g;
+  const frameRe = METADATA_FRAME_RE();
   const yAvgRe = /lavfi\.signalstats\.YAVG=([\d.]+)/;
   const uAvgRe = /lavfi\.signalstats\.UAVG=([\d.]+)/;
   const vAvgRe = /lavfi\.signalstats\.VAVG=([\d.]+)/;
@@ -407,6 +415,60 @@ export function parseEbur128Output(
     mean_lufs: parseFloat(intMatch[1]),
     range_lu: parseFloat(rangeMatch[1]),
   };
+}
+
+/** Most entries video_analyze returns in frame_stats, however long the video. */
+export const MAX_FRAME_STATS_ENTRIES = 300;
+
+/** Bucket width that keeps a video's frame_stats within MAX_FRAME_STATS_ENTRIES. */
+export function frameStatsIntervalSeconds(durationSeconds: number): number {
+  return Math.max(1, Math.ceil(durationSeconds / MAX_FRAME_STATS_ENTRIES));
+}
+
+/**
+ * Averages per-frame blur and exposure readings into fixed time buckets, so a
+ * long video yields a few hundred entries instead of one per frame.
+ * Each entry's timestamp is the start of its bucket.
+ */
+export function aggregateFrameStats(
+  blur: Array<{ timestamp: string; blur: number }>,
+  exposure: Array<{ timestamp: string; brightness?: number; saturation?: number }>,
+  intervalSeconds: number,
+): FrameStats[] {
+  type Sums = { blur: number[]; brightness: number[]; saturation: number[] };
+  const buckets = new Map<number, Sums>();
+  const bucketFor = (timestamp: string): Sums => {
+    const key = Math.floor(parseHMS(timestamp) / intervalSeconds) * intervalSeconds;
+    let sums = buckets.get(key);
+    if (!sums) {
+      sums = { blur: [], brightness: [], saturation: [] };
+      buckets.set(key, sums);
+    }
+    return sums;
+  };
+
+  for (const entry of blur) bucketFor(entry.timestamp).blur.push(entry.blur);
+  for (const entry of exposure) {
+    const sums = bucketFor(entry.timestamp);
+    if (entry.brightness !== undefined) sums.brightness.push(entry.brightness);
+    if (entry.saturation !== undefined) sums.saturation.push(entry.saturation);
+  }
+
+  const mean = (values: number[]): number | undefined =>
+    values.length > 0 ? Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 100) / 100 : undefined;
+
+  return [...buckets.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([start, sums]) => {
+      const stats: FrameStats = { timestamp: formatHMS(start) };
+      const blurMean = mean(sums.blur);
+      const brightnessMean = mean(sums.brightness);
+      const saturationMean = mean(sums.saturation);
+      if (blurMean !== undefined) stats.blur = blurMean;
+      if (brightnessMean !== undefined) stats.brightness = brightnessMean;
+      if (saturationMean !== undefined) stats.saturation = saturationMean;
+      return stats;
+    });
 }
 
 // ---------------------------------------------------------------------------

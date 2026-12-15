@@ -1,6 +1,6 @@
 import { execFile } from "child_process";
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { resolve, join } from "path";
 import { promisify } from "util";
@@ -290,8 +290,7 @@ async function fetchYouTubeCaptions(
 ): Promise<YouTubeCaptionResult | null> {
   if (!captionTrack) return null;
 
-  const workDir = join(tmpdir(), `cvv-youtube-captions-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  mkdirSync(workDir, { recursive: true });
+  const workDir = mkdtempSync(join(tmpdir(), "cvv-youtube-captions-"));
 
   try {
     const args = [

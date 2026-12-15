@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { join } from "path";
 import { homedir } from "os";
-import { copyFileSync, mkdirSync, rmSync } from "fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { loadConfig } from "../config.js";
@@ -10,14 +10,15 @@ import {
   extractFrames,
   calculateAutoFps,
   extractFramesBySegments,
+  fitSegmentsToFrameBudget,
   frameFormatExtension,
   frameFormatMimeType,
 } from "../extractors/frames.js";
 import { extractAudio } from "../extractors/audio.js";
 import { analyzeWithGeminiApi } from "../backends/gemini-api.js";
 import { transcribeWithWhisper } from "../backends/local.js";
-import { transcribeWithOpenAI } from "../backends/openai.js";
-import { parseHMS, shiftAudioResult } from "../utils/timestamps.js";
+import { analyzeWithOpenAI } from "../backends/openai.js";
+import { HMS_INPUT_MESSAGE, HMS_INPUT_REGEX, parseHMS, shiftAudioResult } from "../utils/timestamps.js";
 import {
   buildCaptionAudioResult,
   getCaptionFallbackReason,
@@ -28,8 +29,6 @@ import { createManifest, frameCacheKey, mergeFrames, sampleFrameIndices } from "
 import type { AudioResult, VideoWatchResult, Frame, FrameFormat, Segment, SessionManifest } from "../types.js";
 
 const CONFIG_PATH = join(homedir(), ".claude-video-vision", "config.json");
-
-const HMS_REGEX = /^\d{2}:\d{2}:\d{2}$/;
 
 const SESSIONS_DIR = join(homedir(), ".claude-video-vision", "sessions");
 
@@ -110,24 +109,24 @@ export function registerVideoWatch(server: McpServer): void {
     "Extract frames and process audio from a local video file or YouTube URL. Returns frames (as base64 images or text descriptions) + transcription + audio analysis for Claude to understand the video content. IMPORTANT: For videos longer than 30 seconds, call video_analyze FIRST to get structural data (scene changes, silence, transcription) before calling this tool — use that data to set smart segments with variable FPS. When the video is long enough to trigger audio chunking, the result's `audio.warnings` array (if present) reports chunk-boundary decisions and any per-chunk retries or failures — surface these to the user.",
     {
       path: z.string().describe("Absolute/relative path to the video file, or a YouTube URL"),
-      fps: z.union([z.coerce.number().positive(), z.literal("auto")]).default("auto").describe("Frames per second to extract"),
+      fps: z.union([z.coerce.number().positive(), z.literal("auto")]).optional().describe("Frames per second to extract. Defaults to the configured default_fps (\"auto\" unless changed)."),
       resolution: z.coerce.number().min(128).max(2048).optional().describe("Frame width in px (maintains aspect ratio)"),
       frame_mode: z.enum(["images", "descriptions"]).optional().describe("Return frames as base64 images or text descriptions"),
       frame_format: z.enum(["jpeg", "png", "webp"]).optional().describe("Frame image format for extraction"),
       describer_model: z.enum(["opus", "sonnet", "haiku"]).optional().describe("Model for frame-describer agent"),
-      start_time: z.string().regex(HMS_REGEX, "Must be HH:MM:SS format").optional().describe("Absolute timestamp where extraction starts (measured from the video's 00:00:00). Format: 'HH:MM:SS'."),
-      end_time: z.string().regex(HMS_REGEX, "Must be HH:MM:SS format").optional().describe(
+      start_time: z.string().regex(HMS_INPUT_REGEX, HMS_INPUT_MESSAGE).optional().describe("Absolute timestamp where extraction starts (measured from the video's 00:00:00). Format: 'HH:MM:SS', or 'HH:MM:SS.mmm' for a moment inside a second."),
+      end_time: z.string().regex(HMS_INPUT_REGEX, HMS_INPUT_MESSAGE).optional().describe(
         "Absolute timestamp where extraction ends (NOT a duration). " +
-        "Format: 'HH:MM:SS'. " +
+        "Format: 'HH:MM:SS' or 'HH:MM:SS.mmm'. " +
         "Example: to extract from 1:00 to 1:10, use start_time='00:01:00' end_time='00:01:10'."
       ),
       skip_audio: z.boolean().default(false).describe("Skip audio extraction and transcription — frames only"),
       segments: z.array(z.object({
-        start: z.string().regex(HMS_REGEX, "Must be HH:MM:SS format").describe("Absolute timestamp where this segment starts (measured from the video's 00:00:00)."),
-        end: z.string().regex(HMS_REGEX, "Must be HH:MM:SS format").describe("Absolute timestamp where this segment ends (NOT a duration relative to `start`)."),
+        start: z.string().regex(HMS_INPUT_REGEX, HMS_INPUT_MESSAGE).describe("Absolute timestamp where this segment starts (measured from the video's 00:00:00)."),
+        end: z.string().regex(HMS_INPUT_REGEX, HMS_INPUT_MESSAGE).describe("Absolute timestamp where this segment ends (NOT a duration relative to `start`)."),
         fps: z.number().positive(),
         resolution: z.number().min(128).max(2048).optional(),
-      })).optional().describe("Variable FPS/resolution segments — overrides global fps/start_time/end_time"),
+      })).optional().describe("Variable FPS/resolution segments — overrides global fps/start_time/end_time. The total is kept within the configured max_frames: if the segments would produce more, every segment's fps is lowered by the same factor."),
       view_sample: z.number().min(1).optional().describe("Return only N evenly spaced frames"),
     },
     async (params) => {
@@ -162,7 +161,7 @@ export function registerVideoWatch(server: McpServer): void {
 
       // 2. Calculate fps
       const fps = deriveFps({
-        fps: params.fps,
+        fps: params.fps ?? config.default_fps,
         view_sample: params.view_sample,
         start_time: params.start_time,
         end_time: params.end_time,
@@ -171,8 +170,7 @@ export function registerVideoWatch(server: McpServer): void {
       });
 
       // 3. Prepare work dir
-      const workDir = join(tmpdir(), `cvv-${Date.now()}`);
-      mkdirSync(workDir, { recursive: true });
+      const workDir = mkdtempSync(join(tmpdir(), "cvv-"));
 
       try {
         const framesDir = join(workDir, "frames");
@@ -182,9 +180,17 @@ export function registerVideoWatch(server: McpServer): void {
         //    audio can still run in parallel with the entire segment batch.
 
         let framesPromise: Promise<Frame[]>;
+        let frameBudgetNote: string | null = null;
 
         if (params.segments && params.segments.length > 0) {
-          framesPromise = extractFramesBySegments(safePath, params.segments as Segment[], framesDir, frameFormat).then((segmentFrames) => {
+          const budget = fitSegmentsToFrameBudget(params.segments as Segment[], config.max_frames);
+          if (budget.scaled) {
+            frameBudgetNote =
+              `The segments asked for about ${budget.requestedFrames} frames, more than max_frames (${config.max_frames}). ` +
+              `Each segment's fps was lowered by the same factor (${(config.max_frames / budget.requestedFrames).toFixed(3)}x) to stay within the limit. ` +
+              "Use video_detail on a narrower range to see more frames there.";
+          }
+          framesPromise = extractFramesBySegments(safePath, budget.segments, framesDir, frameFormat).then((segmentFrames) => {
             if (useSession && manifest && sessionDir) {
               manifest = persistFramesToSession(manifest, sessionDir, frameFormat, segmentFrames);
             }
@@ -230,11 +236,10 @@ export function registerVideoWatch(server: McpServer): void {
             endTime: params.end_time,
           });
         } else if (config.backend === "openai") {
-          const audioDir = join(workDir, "audio");
-          audioPromise = extractAudio(safePath, audioDir, {
+          audioPromise = analyzeWithOpenAI(safePath, config, {
             startTime: params.start_time,
             endTime: params.end_time,
-          }).then((wavPath) => transcribeWithOpenAI(wavPath));
+          });
         } else {
           // local
           const audioDir = join(workDir, "audio");
@@ -297,6 +302,10 @@ export function registerVideoWatch(server: McpServer): void {
             ),
           };
           content.push({ type: "text", text: `## Session Manifest\n${JSON.stringify(manifestSummary, null, 2)}` });
+        }
+
+        if (frameBudgetNote) {
+          content.push({ type: "text", text: `## Note\n${frameBudgetNote}` });
         }
 
         // Metadata + audio as text

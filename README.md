@@ -167,6 +167,8 @@ Settings are stored in `~/.claude-video-vision/config.json`:
 }
 ```
 
+`max_frames` caps the frames returned by one call, including requests split into segments (their fps is lowered evenly to fit). `default_fps` is used when a call does not give `fps`.
+
 `frame_format` can be `jpeg`, `png`, or `webp`. `jpeg` remains the default for backwards compatibility; `png` is useful for screen recordings where text and sharp UI edges should stay lossless.
 
 **Whisper models** auto-download to `~/.claude-video-vision/models/` on first use. Available: `tiny`, `base`, `small`, `medium`, `large-v3-turbo`, `large-v3`, `auto` (picks best for your RAM).

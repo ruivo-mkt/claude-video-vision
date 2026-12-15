@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   formatHMS,
+  formatPreciseHMS,
+  HMS_INPUT_REGEX,
+  parseLooseTimestamp,
   parseHMS,
   shiftAudioResult,
 } from "../../src/utils/timestamps.js";
@@ -147,5 +150,55 @@ describe("shiftAudioResult", () => {
     };
     const result = shiftAudioResult(input, 0);
     expect(result.warnings).toEqual(input.warnings);
+  });
+});
+
+describe("formatPreciseHMS", () => {
+  it("keeps whole seconds in plain HH:MM:SS", () => {
+    expect(formatPreciseHMS(61)).toBe("00:01:01");
+  });
+
+  it("adds milliseconds for positions inside a second", () => {
+    expect(formatPreciseHMS(0.5)).toBe("00:00:00.500");
+    expect(formatPreciseHMS(1 / 30)).toBe("00:00:00.033");
+  });
+
+  it("round-trips through parseHMS", () => {
+    expect(parseHMS(formatPreciseHMS(12.25))).toBe(12.25);
+  });
+
+  it("gives 30 distinct labels to the frames of one second at 30 fps", () => {
+    const labels = Array.from({ length: 30 }, (_, i) => formatPreciseHMS(i / 30));
+    expect(new Set(labels).size).toBe(30);
+  });
+});
+
+describe("HMS_INPUT_REGEX", () => {
+  it("accepts whole seconds and up to millisecond precision", () => {
+    expect(HMS_INPUT_REGEX.test("00:01:30")).toBe(true);
+    expect(HMS_INPUT_REGEX.test("00:01:30.5")).toBe(true);
+    expect(HMS_INPUT_REGEX.test("00:01:30.250")).toBe(true);
+  });
+
+  it("rejects other shapes", () => {
+    expect(HMS_INPUT_REGEX.test("1:30")).toBe(false);
+    expect(HMS_INPUT_REGEX.test("00:01:30.2500")).toBe(false);
+  });
+});
+
+describe("parseLooseTimestamp", () => {
+  it("reads HH:MM:SS, MM:SS and plain seconds", () => {
+    expect(parseLooseTimestamp("01:02:03")).toBe(3723);
+    expect(parseLooseTimestamp("01:05")).toBe(65);
+    expect(parseLooseTimestamp("42")).toBe(42);
+    expect(parseLooseTimestamp("00:00:01.5")).toBe(1.5);
+    expect(parseLooseTimestamp(7)).toBe(7);
+  });
+
+  it("returns null instead of throwing on unreadable values", () => {
+    expect(parseLooseTimestamp("soon")).toBeNull();
+    expect(parseLooseTimestamp("")).toBeNull();
+    expect(parseLooseTimestamp(undefined)).toBeNull();
+    expect(parseLooseTimestamp("1:2:3:4")).toBeNull();
   });
 });

@@ -3,7 +3,7 @@ import { promisify } from "util";
 import { readFileSync, readdirSync, mkdirSync, mkdtempSync, existsSync } from "fs";
 import { join } from "path";
 import type { VideoMetadata, Frame, FrameFormat, Segment } from "../types.js";
-import { formatHMS, parseHMS } from "../utils/timestamps.js";
+import { formatPreciseHMS, parseHMS } from "../utils/timestamps.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -154,7 +154,7 @@ export async function extractFrames(
     const filePath = join(outputDir, file);
     const imageData = readFileSync(filePath);
     const base64 = imageData.toString("base64");
-    const timestamp = formatHMS(offsetSeconds + index / fps);
+    const timestamp = formatPreciseHMS(offsetSeconds + index / fps);
 
     return {
       timestamp,
@@ -183,11 +183,14 @@ export interface SegmentFrame extends Frame {
 export function generateTimestampsForSegment(segment: Segment): string[] {
   const startSec = parseHMS(segment.start);
   const endSec = parseHMS(segment.end);
-  const interval = 1 / segment.fps;
   const timestamps: string[] = [];
 
-  for (let t = startSec; t < endSec; t += interval) {
-    timestamps.push(formatHMS(Math.round(t)));
+  // Step by index rather than accumulating 1/fps, so float error never adds
+  // or drops a sample at the end of the range.
+  for (let i = 0; ; i++) {
+    const t = startSec + i / segment.fps;
+    if (t >= endSec - 1e-9) break;
+    timestamps.push(formatPreciseHMS(t));
   }
 
   return timestamps;
@@ -200,6 +203,45 @@ export function generateTimestampsForSegment(segment: Segment): string[] {
  * from frame_0001 on every run, and extractFrames returns every frame_* file
  * in its output directory, so a shared directory would mix segments together.
  */
+/** Rough number of frames ffmpeg's fps filter yields for a segment. */
+export function estimateSegmentFrames(segment: Segment): number {
+  const duration = Math.max(0, parseHMS(segment.end) - parseHMS(segment.start));
+  return Math.max(1, Math.round(duration * segment.fps));
+}
+
+export interface FrameBudgetResult {
+  segments: Segment[];
+  /** Frames the segments would have produced before any scaling. */
+  requestedFrames: number;
+  /** True when fps was lowered to stay within the budget. */
+  scaled: boolean;
+}
+
+/**
+ * Keeps a multi-segment request within `maxFrames` in total. When the
+ * segments would produce more, every segment's fps is lowered by the same
+ * factor, so each range keeps its share of frames instead of later ranges
+ * being cut off. Each segment also gets a hard `max_frames` cap.
+ */
+export function fitSegmentsToFrameBudget(segments: Segment[], maxFrames: number): FrameBudgetResult {
+  const estimates = segments.map(estimateSegmentFrames);
+  const requestedFrames = estimates.reduce((a, b) => a + b, 0);
+  if (requestedFrames <= maxFrames) {
+    return { segments, requestedFrames, scaled: false };
+  }
+
+  const factor = maxFrames / requestedFrames;
+  return {
+    segments: segments.map((segment, i) => ({
+      ...segment,
+      fps: segment.fps * factor,
+      max_frames: Math.max(1, Math.floor(estimates[i] * factor)),
+    })),
+    requestedFrames,
+    scaled: true,
+  };
+}
+
 export async function extractFramesBySegments(
   videoPath: string,
   segments: Segment[],
@@ -222,7 +264,7 @@ export async function extractFramesBySegments(
       format,
       startTime: segment.start,
       endTime: segment.end,
-      maxFrames: 1000,
+      maxFrames: segment.max_frames ?? 1000,
     });
 
     for (const frame of frames) {

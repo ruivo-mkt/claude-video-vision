@@ -1,11 +1,12 @@
 import { z } from "zod";
 import { extname, join } from "path";
 import { homedir } from "os";
-import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { loadConfig } from "../config.js";
 import { resolveVideoInputDetailed } from "../utils/video-source.js";
+import { HMS_INPUT_MESSAGE, HMS_INPUT_REGEX } from "../utils/timestamps.js";
 import { extractFramesBySegments, frameFormatExtension, frameFormatMimeType } from "../extractors/frames.js";
 import type { FrameFormat } from "../types.js";
 import type { SegmentFrame } from "../extractors/frames.js";
@@ -25,8 +26,6 @@ import type { SessionManifest } from "../types.js";
 
 const CONFIG_PATH = join(homedir(), ".claude-video-vision", "config.json");
 const SESSIONS_DIR = join(homedir(), ".claude-video-vision", "sessions");
-
-const HMS_REGEX = /^\d{2}:\d{2}:\d{2}$/;
 
 // ---------------------------------------------------------------------------
 // Internal types
@@ -154,7 +153,7 @@ function lookupTimestampsInManifest(
 export function registerVideoDetail(server: McpServer): void {
   server.tool(
     "video_detail",
-    "Drill into specific segments of a local video file or YouTube URL. Extracts frames at variable FPS/resolution per segment. Separates extraction from viewing: use segments to extract, view/view_sample to control which frames are returned as images. When enable_index is on, frames are cached and deduplicated across calls.",
+    "Drill into specific segments of a local video file or YouTube URL. Extracts frames at variable FPS/resolution per segment. Separates extraction from viewing: use segments to extract, view/view_sample to control which frames are returned as images. When enable_index is on, frames are cached and deduplicated across calls. At most max_frames (from the configuration) images are returned per call; larger sets are evenly sampled down.",
     {
       path: z.string().describe("Absolute/relative path to the video file, or a YouTube URL"),
       segments: z
@@ -162,13 +161,13 @@ export function registerVideoDetail(server: McpServer): void {
           z.object({
             start: z
               .string()
-              .regex(HMS_REGEX, "Must be HH:MM:SS format")
+              .regex(HMS_INPUT_REGEX, HMS_INPUT_MESSAGE)
               .describe(
                 "Absolute timestamp where this segment starts (measured from the video's 00:00:00).",
               ),
             end: z
               .string()
-              .regex(HMS_REGEX, "Must be HH:MM:SS format")
+              .regex(HMS_INPUT_REGEX, HMS_INPUT_MESSAGE)
               .describe(
                 "Absolute timestamp where this segment ends (NOT a duration relative to `start`). " +
                 "Example: to extract from 1:00 to 1:10, use start='00:01:00' end='00:01:10'.",
@@ -180,7 +179,7 @@ export function registerVideoDetail(server: McpServer): void {
         .optional()
         .describe("Segments to extract frames from"),
       view: z
-        .array(z.string().regex(HMS_REGEX, "Must be HH:MM:SS format"))
+        .array(z.string().regex(HMS_INPUT_REGEX, HMS_INPUT_MESSAGE))
         .optional()
         .describe(
           "Specific timestamps to return as images from the session cache",
@@ -228,8 +227,7 @@ export function registerVideoDetail(server: McpServer): void {
       if (params.segments && params.segments.length > 0) {
         // Always extract to a temporary directory so ffmpeg's sequential
         // frame_XXXX.* naming never overwrites previously cached files.
-        const tmpWorkDir = join(tmpdir(), `cvv-detail-${Date.now()}`);
-        mkdirSync(tmpWorkDir, { recursive: true });
+        const tmpWorkDir = mkdtempSync(join(tmpdir(), "cvv-detail-"));
 
         try {
           extractedFrames = await extractFramesBySegments(
@@ -320,6 +318,17 @@ export function registerVideoDetail(server: McpServer): void {
         framesToView = buildViewablePool(extractedFrames, manifest, frameFormat);
       }
 
+      // Never return more than max_frames images in one response: sample the
+      // selection evenly when it is larger.
+      let viewCapNote: string | null = null;
+      if (framesToView.length > config.max_frames) {
+        const total = framesToView.length;
+        framesToView = sampleFrameIndices(total, config.max_frames).map((i) => framesToView[i]);
+        viewCapNote =
+          `${total} frames matched, more than max_frames (${config.max_frames}); returning ${framesToView.length} evenly spaced ones. ` +
+          "Pass view or view_sample, or narrower segments, to choose which frames to see.";
+      }
+
       // ------------------------------------------------------------------
       // Build MCP response content
       // ------------------------------------------------------------------
@@ -358,7 +367,7 @@ export function registerVideoDetail(server: McpServer): void {
       // 2. Frame count info
       content.push({
         type: "text",
-        text: `## Viewing ${framesToView.length} frame(s)`,
+        text: `## Viewing ${framesToView.length} frame(s)` + (viewCapNote ? `\n\n${viewCapNote}` : ""),
       });
 
       // 3. Frames as images
